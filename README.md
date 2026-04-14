@@ -1,8 +1,10 @@
 # OpenClaw Watchdog
 
-Lightweight systemd daemon that monitors an [OpenClaw](https://github.com/openclaw/openclaw) container, auto-fixes known issues, applies updates, and posts status to a Telegram maintenance channel.
+Lightweight systemd daemon that monitors an [OpenClaw](https://github.com/openclaw/openclaw) container, auto-fixes known issues, applies updates, and posts status to Telegram.
 
 Runs **outside** the container on the Docker host — so it can still act when the container itself is broken.
+
+> **AI agents:** See [CLAUDE.md](CLAUDE.md) for development rules and coding guidelines.
 
 ## Features
 
@@ -10,17 +12,20 @@ Runs **outside** the container on the Docker host — so it can still act when t
 - **Auto-fix** — analyzes container logs and applies known fixes (e.g. removes unrecognized config keys)
 - **Auto-restart** — starts stopped containers via `docker compose up -d`
 - **Daily updates** (04:00) — `git fetch` → `git pull` → `docker build` → `docker compose up -d`
-- **LLM changelog summaries** — uses Ollama (Kimi K2.5) to generate human-readable release notes
-- **Telegram notifications** — posts all events to a configurable Telegram topic
-- **Fallback** — if LLM is unavailable, posts raw commit changelogs instead
+- **LLM changelog summaries** — uses Ollama to generate human-readable release notes
+- **Telegram topic routing** — routes different message types to separate Telegram topics:
+  - **maintenance** — health alerts, restart notifications, auto-fixes
+  - **updates** — update notifications, changelogs
+  - **watchdog** — daemon start/stop messages
+- **Fallback** — if LLM is unavailable, posts raw commit changelogs; if topic-specific IDs aren't set, falls back to a default topic
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.9+
 - Docker + Docker Compose
 - An OpenClaw instance running from a git-cloned source repo
 - Ollama container (for LLM changelog summaries, optional)
-- A Telegram bot token
+- A Telegram bot token (optional — runs without, just skips notifications)
 
 ## Install
 
@@ -39,15 +44,18 @@ sudo bash install.sh
 
 ## Configuration
 
-All config is via environment variables in `/opt/openclaw-watchdog/.env`:
+All config is via environment variables in `.env`:
 
-| Variable | Description |
-|---|---|
-| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token |
-| `TELEGRAM_CHAT_ID` | Target chat/group ID |
-| `TELEGRAM_TOPIC_ID` | Forum topic/thread ID for messages |
-| `OLLAMA_CONTAINER` | Ollama Docker container name (default: `ollama`) |
-| `OLLAMA_MODEL` | LLM model for changelog summaries (default: `kimi-k2.5:cloud`) |
+| Variable | Description | Default |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token | (empty — disables notifications) |
+| `TELEGRAM_CHAT_ID` | Target chat/group ID | (empty) |
+| `TELEGRAM_TOPIC_ID` | Default forum topic ID (fallback) | `0` |
+| `TELEGRAM_TOPIC_MAINTENANCE` | Topic for health alerts | falls back to `TELEGRAM_TOPIC_ID` |
+| `TELEGRAM_TOPIC_UPDATES` | Topic for update notifications | falls back to `TELEGRAM_TOPIC_ID` |
+| `TELEGRAM_TOPIC_WATCHDOG` | Topic for daemon start/stop | falls back to `TELEGRAM_TOPIC_ID` |
+| `OLLAMA_CONTAINER` | Ollama Docker container name | `ollama` |
+| `OLLAMA_MODEL` | LLM model for changelogs | `kimi-k2.5:cloud` |
 
 Paths and behavior constants (update check hour, health interval, etc.) are configured at the top of `watchdog.py`.
 
@@ -59,12 +67,23 @@ sudo systemctl status openclaw-watchdog
 sudo systemctl restart openclaw-watchdog
 sudo journalctl -u openclaw-watchdog -f
 
-# Trigger an update manually (outside the daemon)
-sudo bash -c 'source /opt/openclaw-watchdog/.env && export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_TOPIC_ID && python3 /opt/openclaw-watchdog/watchdog.py --update-now'
+# Test topic routing (sends a test message to each topic)
+python3 /opt/openclaw-watchdog/watchdog.py --test-topics
+
+# Trigger an update manually
+python3 /opt/openclaw-watchdog/watchdog.py --update-now
 
 # Logs
 tail -f /var/log/openclaw-watchdog/watchdog.log
 ```
+
+## Tests
+
+```bash
+python3 -m unittest test_watchdog -v
+```
+
+Tests cover topic routing resolution, Telegram message dispatch, fallback behavior, and error handling. All external calls are mocked.
 
 ## How it works
 
@@ -77,13 +96,17 @@ tail -f /var/log/openclaw-watchdog/watchdog.log
 │    │   → auto-fix → restart      │
 │    ├─ exited/created? → start    │
 │    └─ unhealthy? → notify        │
+│         → topic: maintenance     │
 │                                  │
 │  daily 04:00:                    │
 │    ├─ git fetch                  │
 │    ├─ update available?          │
 │    │   → pull → build → up -d   │
 │    └─ LLM changelog summary     │
-│        → Telegram                │
+│        → topic: updates          │
+│                                  │
+│  start/stop:                     │
+│    └─ → topic: watchdog          │
 └──────────────────────────────────┘
 ```
 

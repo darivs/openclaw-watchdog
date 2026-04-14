@@ -5,6 +5,7 @@ auto-fixes known issues, applies updates, and posts status to Telegram.
 
 Runs as a systemd service on the host (outside the container).
 """
+from __future__ import annotations
 
 import json
 import logging
@@ -30,6 +31,18 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 TELEGRAM_TOPIC_ID = int(os.environ.get("TELEGRAM_TOPIC_ID", "0"))
 
+# Topic routing: different message types go to different Telegram topics
+def _topic_id(env_key: str) -> int:
+    """Resolve a topic ID from env, falling back to TELEGRAM_TOPIC_ID."""
+    val = os.environ.get(env_key, "").strip()
+    return int(val) if val else 0
+
+TELEGRAM_TOPICS = {
+    "maintenance": _topic_id("TELEGRAM_TOPIC_MAINTENANCE") or TELEGRAM_TOPIC_ID,
+    "updates":     _topic_id("TELEGRAM_TOPIC_UPDATES") or TELEGRAM_TOPIC_ID,
+    "watchdog":    _topic_id("TELEGRAM_TOPIC_WATCHDOG") or TELEGRAM_TOPIC_ID,
+}
+
 OLLAMA_CONTAINER = os.environ.get("OLLAMA_CONTAINER", "ollama")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "kimi-k2.5:cloud")
 
@@ -41,29 +54,32 @@ COOLDOWN_AFTER_FIX = 300           # wait 5 min after a fix before next check
 LOG_TAIL_LINES = 50
 
 LOG_DIR = Path("/var/log/openclaw-watchdog")
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_DIR / "watchdog.log"),
-        logging.StreamHandler(sys.stdout),
-    ],
-)
+def _setup_logging():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(LOG_DIR / "watchdog.log"),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
 log = logging.getLogger("watchdog")
 
 # ── Telegram ─────────────────────────────────────────────────────
 
-def tg_send(text: str, parse_mode: str = "Markdown") -> bool:
-    """Send a message to the maintenance Telegram topic."""
+def tg_send(text: str, topic: str = "maintenance", parse_mode: str = "Markdown") -> bool:
+    """Send a message to a Telegram topic. topic: 'maintenance', 'updates', or 'watchdog'."""
     if not TELEGRAM_BOT_TOKEN:
         log.warning("No TELEGRAM_BOT_TOKEN set, skipping notification")
         return False
+    topic_id = TELEGRAM_TOPICS.get(topic, TELEGRAM_TOPICS["maintenance"])
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = json.dumps({
         "chat_id": TELEGRAM_CHAT_ID,
-        "message_thread_id": TELEGRAM_TOPIC_ID,
+        "message_thread_id": topic_id,
         "text": text,
         "parse_mode": parse_mode,
     }).encode()
@@ -456,7 +472,7 @@ def run_update_cycle():
         return False
 
     log.info(f"Update available: {current_ver} -> {latest_ver}")
-    tg_send(f"🔄 *Update verfügbar*\n`{current_ver}` → `{latest_ver}`\n\nStarte Update...")
+    tg_send(f"🔄 *Update verfügbar*\n`{current_ver}` → `{latest_ver}`\n\nStarte Update...", topic="updates")
 
     ok, desc, old_head = apply_update()
     if ok:
@@ -468,7 +484,8 @@ def run_update_cycle():
             f"{status_emoji} *Update abgeschlossen*\n"
             f"`{current_ver}` → `{latest_ver}`\n\n"
             f"Container: {'healthy' if healthy else 'starting/unhealthy'}\n"
-            f"```\n{desc}\n```"
+            f"```\n{desc}\n```",
+            topic="updates",
         )
 
         # Post LLM-summarized changelog
@@ -489,27 +506,37 @@ def run_update_cycle():
                 msg = header + summary
                 if len(msg) > 4000:
                     msg = msg[:3990] + "\n…"
-                tg_send(msg)
+                tg_send(msg, topic="updates")
             else:
                 # Fallback: post raw changelogs if LLM fails
                 log.warning("LLM summary failed, posting raw changelogs")
-                tg_send(f"📋 *Changelog* (`{current_ver}` → `{latest_ver}`):")
+                tg_send(f"📋 *Changelog* (`{current_ver}` → `{latest_ver}`):", topic="updates")
                 for entry in changelogs:
                     if len(entry) > 4000:
                         entry = entry[:3990] + "\n…"
-                    tg_send(entry)
+                    tg_send(entry, topic="updates")
                     time.sleep(0.5)
         else:
             log.info("No version tags found between old and new HEAD")
     else:
-        tg_send(f"❌ *Update fehlgeschlagen*\n`{current_ver}` → `{latest_ver}`\n\n{desc}")
+        tg_send(f"❌ *Update fehlgeschlagen*\n`{current_ver}` → `{latest_ver}`\n\n{desc}", topic="updates")
 
     return True
 
 def main():
     global _running
+    _setup_logging()
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+
+    # ── CLI: --test-topics ──
+    if "--test-topics" in sys.argv:
+        log.info("Testing topic routing...")
+        for topic in ("watchdog", "maintenance", "updates"):
+            tid = TELEGRAM_TOPICS.get(topic, 0)
+            ok = tg_send(f"🧪 *Topic-Test:* `{topic}` (ID: {tid})", topic=topic)
+            log.info(f"  {topic} (topic_id={tid}): {'✓' if ok else '✗'}")
+        return
 
     # ── CLI: --update-now ──
     if "--update-now" in sys.argv:
@@ -518,14 +545,14 @@ def main():
             run_update_cycle()
         except Exception as e:
             log.exception(f"Update error: {e}")
-            tg_send(f"❌ *Update-Check Fehler*\n`{e}`")
+            tg_send(f"❌ *Update-Check Fehler*\n`{e}`", topic="updates")
         return
 
     if not TELEGRAM_BOT_TOKEN:
         log.warning("TELEGRAM_BOT_TOKEN not set — notifications disabled")
 
     log.info("OpenClaw Watchdog started")
-    tg_send("🔧 *OpenClaw Watchdog* gestartet\nHealth-Check alle 2 Min, Update-Check täglich 04:00")
+    tg_send("🔧 *OpenClaw Watchdog* gestartet\nHealth-Check alle 2 Min, Update-Check täglich 04:00", topic="watchdog")
 
     last_update_check_date = None
     cooldown_until = 0
@@ -585,7 +612,7 @@ def main():
                 run_update_cycle()
             except Exception as e:
                 log.exception(f"Update check error: {e}")
-                tg_send(f"❌ *Update-Check Fehler*\n`{e}`")
+                tg_send(f"❌ *Update-Check Fehler*\n`{e}`", topic="updates")
 
         # Sleep in small increments for responsive shutdown
         for _ in range(HEALTH_CHECK_INTERVAL):
@@ -594,7 +621,7 @@ def main():
             time.sleep(1)
 
     log.info("Watchdog stopped")
-    tg_send("🛑 *OpenClaw Watchdog* gestoppt")
+    tg_send("🛑 *OpenClaw Watchdog* gestoppt", topic="watchdog")
 
 if __name__ == "__main__":
     main()
